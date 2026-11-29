@@ -304,6 +304,8 @@ class WebChannel(BaseWsChannel):
         # and must never delay listener readiness or shutdown.
         self._extensions_active = False
         self._extensions_lock = asyncio.Lock()
+        # The extension runtime's start in the background, while it runs.
+        self._extensions_start: asyncio.Task | None = None
         self._on_message_cb: Callable[[Message], Any] | None = None
         self._method_handlers: dict[str, MethodHandler] = {}
         self._local_only_methods: set[str] = set(_LOCAL_ONLY_METHODS)
@@ -983,7 +985,10 @@ class WebChannel(BaseWsChannel):
 
         ``start()`` calls it in the background once the listener is ready, so the
         installed packages run before any client connects. A frame that arrives
-        first starts it itself and waits on the same lock.
+        first starts it itself and waits on the same lock. Once the runtime is up,
+        every connection already open is announced: it connected before the
+        runtime's connect hook existed. An announcement sends declarations only
+        when they changed, so a connection announced twice receives them once.
         """
 
         if self._extensions_active:
@@ -995,10 +1000,22 @@ class WebChannel(BaseWsChannel):
 
             runtime = await init_gateway_extensions(self)
             self._extensions_active = True
-            if runtime is not None and ws is not None:
-                # The connection that triggered the lazy start missed the channel's
-                # on_connect hook; announce it now so it still receives declarations.
-                await notify_gateway_connect(ws)
+            if runtime is None:
+                return
+            waiting = list(self.clients)
+            if ws is not None and ws not in waiting:
+                waiting.append(ws)
+            for connection in waiting:
+                await notify_gateway_connect(connection)
+
+    async def _cancel_extensions_start(self) -> None:
+        """Cancel the background start of the extension runtime and wait for it to end."""
+
+        task = self._extensions_start
+        if task is None or task.done():
+            return
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
     async def _shutdown_extensions(self) -> None:
         """Stop the extension runtime if this channel ever started it."""
@@ -1026,7 +1043,6 @@ class WebChannel(BaseWsChannel):
         )
         self._listener = listener
         self._listener_available.set()
-        extensions: asyncio.Task | None = None
         try:
             await listener.start()
             self._running = True
@@ -1039,12 +1055,11 @@ class WebChannel(BaseWsChannel):
             # Start the extension runtime with the Gateway, in the background once the
             # listener is ready, so installed Gateway packages run before any client
             # connects. A frame that arrives first waits on the same lock as before.
-            extensions = asyncio.create_task(self.ensure_extensions())
-            extensions.add_done_callback(_log_extension_start_failure)
+            self._extensions_start = asyncio.create_task(self.ensure_extensions())
+            self._extensions_start.add_done_callback(_log_extension_start_failure)
             await listener.wait_closed()
         finally:
-            if extensions is not None and not extensions.done():
-                extensions.cancel()
+            await self._cancel_extensions_start()
             await listener.stop()
 
     async def ensure_web_proxy_session(self) -> aiohttp.ClientSession:
@@ -1087,6 +1102,9 @@ class WebChannel(BaseWsChannel):
         """停止 WebSocket 服务并清理连接."""
         self._running = False
         self._stop_trajectory_hints()
+        # A start still running is cancelled and ends before the runtime is stopped,
+        # so a runtime it half started is shut down (install_gateway_extensions).
+        await self._cancel_extensions_start()
         await self._shutdown_extensions()
 
         all_clients = list(self.clients)

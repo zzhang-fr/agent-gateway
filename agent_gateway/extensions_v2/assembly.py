@@ -63,6 +63,11 @@ async def install_gateway_extensions(
             logger.exception("[GatewayExtensions] assembly failed; extension features are unavailable")
             await assembly.runtime.shutdown()
             return None
+        except BaseException:
+            # A cancelled start (the Gateway stopping) has registered handlers and may
+            # have started packages; release them before the cancellation goes on.
+            await assembly.runtime.shutdown()
+            raise
         _hook_disconnect(channel)
         _ASSEMBLY = assembly
         try:
