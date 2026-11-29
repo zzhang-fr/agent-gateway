@@ -63,6 +63,11 @@ async def install_gateway_extensions(
             logger.exception("[GatewayExtensions] assembly failed; extension features are unavailable")
             await assembly.runtime.shutdown()
             return None
+        except BaseException:
+            # A cancelled start (the Gateway stopping) has registered handlers and may
+            # have started packages; release them before the cancellation goes on.
+            await assembly.runtime.shutdown()
+            raise
         _hook_disconnect(channel)
         _ASSEMBLY = assembly
         try:
@@ -71,6 +76,14 @@ async def install_gateway_extensions(
             _LOCAL_CLI = await start_local_cli(assembly.runtime)
         except Exception:  # noqa: BLE001 - CLI unavailability must not disable the Gateway
             logger.exception("[GatewayExtensions] local CLI unavailable")
+        except BaseException:
+            # Cancelled while the local CLI starts: this installation is undone as a
+            # whole. _LOCK is held here, so the runtime is shut down directly rather
+            # than through shutdown_gateway_extensions(), which takes the lock.
+            if _ASSEMBLY is assembly:
+                _ASSEMBLY = None
+            await assembly.runtime.shutdown()
+            raise
         logger.info("[GatewayExtensions] assembly ready")
         return assembly
 
