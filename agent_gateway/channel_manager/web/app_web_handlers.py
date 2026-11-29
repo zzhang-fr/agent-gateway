@@ -2342,6 +2342,29 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
         result = _detect_external_cli_agent(cli_agent, cli_path, use_builtin)
         await channel.send_response(ws, req_id, ok=True, payload=result)
 
+    async def _external_cli_models(ws, req_id, params, session_id):
+        """Serve ``external_cli.models``: the models a CLI offers, as the CLI reports them where the Gateway runs."""
+        from agent_gateway.common.external_cli_models import (
+            ExternalCliLoginError,
+            external_cli_model_kinds,
+            list_external_cli_models,
+        )
+
+        cli_agent = str((params or {}).get("cli_agent") or "").strip().lower()
+        if cli_agent not in external_cli_model_kinds():
+            await channel.send_response(
+                ws, req_id, ok=False, error="unsupported external cli agent", code="BAD_REQUEST"
+            )
+            return
+        # A frozen desktop Gateway exposes the managed CLIs and SDKs on its first external-CLI request.
+        _activate_managed_external_cli_paths_if_needed()
+        try:
+            payload = await list_external_cli_models(cli_agent)
+        except ExternalCliLoginError as exc:
+            await channel.send_response(ws, req_id, ok=False, error=str(exc), code=exc.code)
+            return
+        await channel.send_response(ws, req_id, ok=True, payload=payload)
+
     async def _external_cli_validate_paths(ws, req_id, params, session_id):
         if not isinstance(params, dict):
             await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
@@ -5688,6 +5711,7 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
 
     channel.register_method("external_cli.detect", _external_cli_detect)
     channel.register_method("external_cli.validate_paths", _external_cli_validate_paths)
+    channel.register_method("external_cli.models", _external_cli_models)
     channel.register_method("external_cli.prune_path_histories", _external_cli_prune_path_histories)
     channel.register_method("external_cli.codex_install_status", _external_cli_codex_install_status)
     channel.register_method("external_cli.install_status", _external_cli_install_status)
