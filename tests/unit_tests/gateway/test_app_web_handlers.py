@@ -3768,3 +3768,31 @@ async def test_session_permission_mode_reaches_the_agent_server(monkeypatch):
     assert request.params["permission_mode"] == "acceptEdits"
     assert channel.responses[-1]["ok"] is True
     assert channel.responses[-1]["payload"] == {"applied": True}
+
+
+@pytest.mark.asyncio
+async def test_external_cli_models_lists_the_models_the_cli_reports(monkeypatch):
+    from agent_gateway.common import external_cli_models
+    from agent_gateway.common.external_cli_models import ExternalCliLoginError
+
+    calls: list[str] = []
+
+    async def fake_list(cli_agent):
+        calls.append(cli_agent)
+        if cli_agent == "claude":
+            raise ExternalCliLoginError("Claude Code did not report its models in time.", "TIMEOUT")
+        return {"cli_agent": cli_agent, "models": [{"model": "gpt-6-luna", "is_default": True}]}
+
+    monkeypatch.setattr(external_cli_models, "list_external_cli_models", fake_list)
+    channel = FakeWebChannel()
+    _register_web_handlers(WebHandlersBindParams(channel=channel))
+
+    await channel.methods["external_cli.models"](object(), "r1", {"cli_agent": "Codex"}, "s")
+    assert channel.responses[-1]["ok"] is True
+    assert channel.responses[-1]["payload"]["models"][0]["model"] == "gpt-6-luna"
+    await channel.methods["external_cli.models"](object(), "r2", {"cli_agent": "claude"}, "s")
+    assert channel.responses[-1]["ok"] is False
+    assert channel.responses[-1]["code"] == "TIMEOUT"
+    await channel.methods["external_cli.models"](object(), "r3", {"cli_agent": "gemini"}, "s")
+    assert channel.responses[-1]["code"] == "BAD_REQUEST"
+    assert calls == ["codex", "claude"]
