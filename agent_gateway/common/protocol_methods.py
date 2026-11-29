@@ -73,3 +73,5 @@ _ensure_req_method("VIDEO_CONVERSATION_APPEND", "video.conversation.append")
 # An application plugin starts a turn in a Session through the AgentServer's Session mailbox
 # (agent_gateway.extensions.sdk.session_turn).
 _ensure_req_method("SESSION_START_TURN", "session.start_turn")
+# A client sets an External Harness session's permission mode during its turn too.
+_ensure_req_method("SESSION_PERMISSION_MODE", "session.permission_mode")

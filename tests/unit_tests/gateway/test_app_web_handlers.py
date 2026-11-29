@@ -3748,3 +3748,23 @@ async def test_web_channel_refuses_session_start_turn_from_a_browser() -> None:
         "error": "session.start_turn is for application plugins",
         "code": "FORBIDDEN",
     }]
+
+
+@pytest.mark.asyncio
+async def test_session_permission_mode_reaches_the_agent_server(monkeypatch):
+    client = WebSocketAgentServerClient()
+    client._apply_connection_ack({"payload": {"readiness": "AGENT_READY"}})
+    send = AsyncMock(return_value=SimpleNamespace(ok=True, payload={"applied": True}))
+    monkeypatch.setattr(client, "send_request", send)
+    channel = _bind(agent_client=client)
+
+    await channel.methods["session.permission_mode"](
+        object(), "mode-1", {"permission_mode": "acceptEdits"}, "session-1", "user-1",
+    )
+
+    request = send.call_args.args[0]
+    assert request.method == "session.permission_mode"
+    assert request.session_id == "session-1"
+    assert request.params["permission_mode"] == "acceptEdits"
+    assert channel.responses[-1]["ok"] is True
+    assert channel.responses[-1]["payload"] == {"applied": True}
