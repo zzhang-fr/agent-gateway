@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -163,6 +164,66 @@ def create_extension():
     return Extension()
 """
 
+# stop() imports a module of its own package, as a cleanup helper would.
+IMPORTING_STOP_ENTRY = """\
+import json
+from pathlib import Path
+
+VERSION = json.loads((Path(__file__).resolve().parent / "manifest.json").read_text())["package"]["version"]
+
+
+class Extension:
+    def register(self, registrar):
+        async def handler(event, ops, next_handler):
+            return await next_handler(event)
+
+        registrar.register_event_handler("gateway.request", handler, {}, "user")
+
+    def stop(self):
+        from . import cleanup
+
+        cleanup.run(VERSION)
+
+
+def create_extension():
+    return Extension()
+"""
+
+CLEANUP_HELPER = """\
+from pathlib import Path
+
+LOG = Path({log!r})
+
+
+def run(version):
+    with LOG.open("a", encoding="utf-8") as log:
+        log.write(f"cleaned {{version}}\\n")
+"""
+
+# An async stop() that, when cancelled at the limit, waits for its own cleanup first.
+STUBBORN_STOP_ENTRY = """\
+import asyncio
+
+
+class Extension:
+    def register(self, registrar):
+        async def handler(event, ops, next_handler):
+            return await next_handler(event)
+
+        registrar.register_event_handler("gateway.request", handler, {}, "user")
+
+    async def stop(self):
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.8)
+            raise
+
+
+def create_extension():
+    return Extension()
+"""
+
 FAILING_STOP_ENTRY = """\
 class Extension:
     def register(self, registrar):
@@ -180,7 +241,10 @@ def create_extension():
 """
 
 
-def _package_zip(tmp_path: Path, entry: str, *, version: str = "0.1.0", package_id: str = "demo.hooks") -> Path:
+def _package_zip(
+    tmp_path: Path, entry: str, *, version: str = "0.1.0", package_id: str = "demo.hooks",
+    files: dict[str, str] | None = None,
+) -> Path:
     source = tmp_path / "src" / package_id / version
     source.mkdir(parents=True)
     manifest = {
@@ -191,6 +255,8 @@ def _package_zip(tmp_path: Path, entry: str, *, version: str = "0.1.0", package_
     }
     (source / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     (source / "extension.py").write_text(entry, encoding="utf-8")
+    for name, text in (files or {}).items():
+        (source / name).write_text(text, encoding="utf-8")
     archive = tmp_path / f"{package_id}-{version}.zip"
     with zipfile.ZipFile(archive, "w") as bundle:
         for file in source.iterdir():
@@ -422,6 +488,52 @@ async def test_a_slow_stop_is_bounded_by_the_time_limit(tmp_path, caplog):
         assert time.monotonic() - began < 3
         assert "stop() did not end within 0.3 s" in caplog.text
         assert not (tmp_path / "extension_pkgs" / "demo.hooks").exists()
+    finally:
+        await runtime.shutdown()
+
+
+@REPORTED
+@pytest.mark.parametrize("operation", ["uninstall", "new version"])
+async def test_a_stop_that_imports_its_own_module_finds_it(tmp_path, reported, operation):
+    log = tmp_path / "calls.log"
+    helper = {"cleanup.py": CLEANUP_HELPER.format(log=str(log))}
+    runtime = await _runtime(tmp_path)
+    manager = await _manager(tmp_path, runtime, reported)
+    try:
+        await manager.install([_package_zip(tmp_path, IMPORTING_STOP_ENTRY, files=helper)])
+
+        if operation == "uninstall":
+            report = await manager.uninstall("demo.hooks")
+        else:
+            (report,) = await manager.install(
+                [_package_zip(tmp_path, IMPORTING_STOP_ENTRY, version="0.2.0", files=helper)]
+            )
+
+        assert report.status == "SUCCESS"
+        assert _calls(log) == ["cleaned 0.1.0"]
+    finally:
+        await _close(manager, runtime, reported)
+
+
+async def test_a_stop_that_waits_out_its_cancellation_is_still_bounded(tmp_path, caplog):
+    runtime = await _runtime(tmp_path, lifecycle_timeout=0.2)
+    manager = await _manager(tmp_path, runtime, False)
+    try:
+        await manager.install([_package_zip(tmp_path, STUBBORN_STOP_ENTRY)])
+        began = time.monotonic()
+
+        with caplog.at_level(logging.INFO, logger="agent_gateway.extensions_v2.lifecycle"):
+            report = await manager.uninstall("demo.hooks")
+            waited = time.monotonic() - began
+
+            assert report.status == "SUCCESS"
+            assert waited < 0.7
+            assert "stop() did not end within 0.2 s" in caplog.text
+            # The hook still runs, tracked, and is reported when it ends.
+            assert len(runtime.lifecycle.overdue) == 1
+            await asyncio.wait(set(runtime.lifecycle.overdue), timeout=3)
+            assert not runtime.lifecycle.overdue
+            assert "stop() ended after its limit" in caplog.text
     finally:
         await runtime.shutdown()
 

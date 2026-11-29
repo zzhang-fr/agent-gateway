@@ -379,8 +379,13 @@ class GatewayRuntime:
     def _release(self, activation: _Activation) -> None:
         """Release an activation and schedule its package's stop(), once per activation."""
 
-        if activation.release():
-            self.lifecycle.schedule(activation.package, STOP)
+        if activation.released:
+            return
+        # The package's modules stay loaded until stop() ends, so a stop() that
+        # imports a module of its own package still finds it.
+        activation.hold()
+        activation.release()
+        self.lifecycle.schedule(activation.package, STOP, done=activation.unhold)
 
     async def settle_package(self, package_id: str) -> None:
         """Wait until the start() and stop() hooks scheduled so far for ``package_id`` have ended.
@@ -849,6 +854,7 @@ class _Activation:
         self._running = 0
         self._released = False
         self._purged = False
+        self._holds = 0
 
     @property
     def released(self) -> bool:
@@ -872,8 +878,17 @@ class _Activation:
         self._purge_when_idle()
         return first
 
+    def hold(self) -> None:
+        """Keep the package's modules loaded until :meth:`unhold`, after release too."""
+
+        self._holds += 1
+
+    def unhold(self) -> None:
+        self._holds -= 1
+        self._purge_when_idle()
+
     def _purge_when_idle(self) -> None:
-        if self._released and self._running == 0 and not self._purged:
+        if self._released and self._running == 0 and self._holds == 0 and not self._purged:
             self._purged = True
             release_package_modules(self.package)
 
