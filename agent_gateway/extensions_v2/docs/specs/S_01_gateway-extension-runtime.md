@@ -21,7 +21,8 @@
 | `intercept_gateway_frame` | `async (ws, req_id, method, params, headers=None, *, request_context=None) -> tuple[bool, dict]` | 返回 `(visited, params)`；`visited=True` 表示已处置，原生分发必须跳过 |
 | `notify_gateway_disconnect` | `async (ws, session_ids=None) -> None` | 对齐 WebChannel 断连回调，向运行时传递会话集合并清理该连接的 connection 作用域状态；不抛异常 |
 
-三个入口均幂等或 fail-open：任何异常都不得阻断 Gateway 的原生路径。
+三个入口均幂等；默认 fail-open：入口与 Handler 的异常不阻断 Gateway 的原生路径。
+唯一的例外是以 `on_failure="block"` 登记的 `gateway.request` Handler（第 3 节）：它失败时请求被拒绝，返回 `EXTENSION_FAILED`。
 
 ## 2. 配置契约
 
@@ -58,8 +59,13 @@
 版本选择：同一 `package.id` 取最高版本目录。
 
 入口工厂与 `register` 均为同步函数；处理业务事件的 Handler 可以是异步函数。
-`registrar.register_event_handler(event_type, handler, match_pattern="*", handler_level="user")`
-返回包内 Handler ID。`match_pattern` 可为映射，支持 `target.package_id` 等点路径；`"*"` 表示匹配全部输入。
+`registrar.register_event_handler(event_type, handler, match_pattern="*", handler_level="user", *, on_failure="continue")`
+返回包内 Handler ID。`on_failure` 决定 Handler 失败时请求怎样处理：
+`"continue"`（默认）当作该 Handler 不存在，继续原生路径；`"block"` 只用于 `gateway.request`，
+Handler 抛出异常、返回无法使用的结果或在请求时限内未结束时，请求被拒绝，返回 `EXTENSION_FAILED`（状态 503），
+使未作出决定的策略不被绕过。其他事件登记 `"block"`、或取其他值时登记失败（`ValueError`）。
+`"block"` 只覆盖实际调用到的 Handler：`match_pattern` 不匹配的请求、先前 Handler 已处置的请求，
+以及不经过 `gateway.request` 的入口（例如 HTTP）都不受它约束。`match_pattern` 可为映射，支持 `target.package_id` 等点路径；`"*"` 表示匹配全部输入。
 Handler 接收 `(event, ops, next_handler)`，事件输入位于 `event.event_input`；调用
 `await next_handler(event)` 继续事件链。不在工厂或注册阶段取得连接相关 Ops，Ops 随实际 Handler 调用发放。
 
