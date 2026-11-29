@@ -979,10 +979,11 @@ class WebChannel(BaseWsChannel):
         await self._listener.wait_ready()
 
     async def ensure_extensions(self, ws: Any = None) -> None:
-        """Start the extension runtime on first use and announce ``ws`` to it.
+        """Start the extension runtime once and announce ``ws`` to it.
 
-        The runtime imports Core and every installed package synchronously, so it
-        starts on the first extension-bearing frame instead of during ``start()``.
+        ``start()`` calls it in the background once the listener is ready, so the
+        installed packages run before any client connects. A frame that arrives
+        first starts it itself and waits on the same lock.
         """
 
         if self._extensions_active:
@@ -1025,6 +1026,7 @@ class WebChannel(BaseWsChannel):
         )
         self._listener = listener
         self._listener_available.set()
+        extensions: asyncio.Task | None = None
         try:
             await listener.start()
             self._running = True
@@ -1034,8 +1036,15 @@ class WebChannel(BaseWsChannel):
                 self.config.port,
                 self.config.path,
             )
+            # Start the extension runtime with the Gateway, in the background once the
+            # listener is ready, so installed Gateway packages run before any client
+            # connects. A frame that arrives first waits on the same lock as before.
+            extensions = asyncio.create_task(self.ensure_extensions())
+            extensions.add_done_callback(_log_extension_start_failure)
             await listener.wait_closed()
         finally:
+            if extensions is not None and not extensions.done():
+                extensions.cancel()
             await listener.stop()
 
     async def ensure_web_proxy_session(self) -> aiohttp.ClientSession:
@@ -2858,3 +2867,12 @@ class WebChannel(BaseWsChannel):
 
     # Public alias for HTTP dispatch (G.CLS.11).
     parse_mode = _parse_mode
+
+
+def _log_extension_start_failure(task: asyncio.Task) -> None:
+    """Log a failure of the extension runtime that the Gateway started in the background."""
+    if task.cancelled():
+        return
+    error = task.exception()
+    if error is not None:
+        logger.error("WebChannel: the extension runtime did not start: %s", error, exc_info=error)
