@@ -46,14 +46,17 @@ def fake_sdks(monkeypatch: pytest.MonkeyPatch):
             seen["codex_closed"] = True
 
         async def models(self):
+            seen["codex_listings"] = int(seen.get("codex_listings", 0)) + 1
             if seen.get("codex_slow"):
                 await asyncio.sleep(10)
+            if "codex_release" in seen:
+                await seen["codex_release"].wait()
             return SimpleNamespace(
-                data=[
+                data=seen.get("codex_data", [
                     _codex_model("gpt-6-sol", is_default=True),
                     _codex_model("gpt-6-luna", efforts=("low",)),
                     _codex_model("codex-auto-review", hidden=True),
-                ],
+                ]),
                 next_cursor=None,
             )
 
@@ -149,3 +152,62 @@ async def test_another_cli_or_a_missing_one_is_refused(fake_sdks, monkeypatch) -
     with pytest.raises(ExternalCliLoginError) as raised:
         await models_module.list_external_cli_models("codex")
     assert raised.value.code == "CLI_NOT_FOUND"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cli_agent", ["claude", "codex"])
+async def test_a_catalog_with_no_model_to_run_fails_the_listing(fake_sdks, cli_agent) -> None:
+    # Claude Code reports an empty list; Codex reports hidden models only.
+    fake_sdks["claude_info"] = {"models": [{"displayName": "no value"}]}
+    fake_sdks["codex_data"] = [_codex_model("codex-auto-review", hidden=True)]
+    with pytest.raises(ExternalCliLoginError) as raised:
+        await models_module.list_external_cli_models(cli_agent)
+    assert raised.value.code == "MODELS_UNAVAILABLE"
+
+
+@pytest.mark.asyncio
+async def test_a_request_during_a_listing_shares_it(fake_sdks) -> None:
+    fake_sdks["codex_release"] = asyncio.Event()
+    first = asyncio.create_task(models_module.list_external_cli_models("codex"))
+    await asyncio.sleep(0)
+    second = asyncio.create_task(models_module.list_external_cli_models("codex"))
+    await asyncio.sleep(0)
+    fake_sdks["codex_release"].set()
+
+    assert await first == await second
+    assert fake_sdks["codex_listings"] == 1
+    # A request after the listing ended starts a new one.
+    await models_module.list_external_cli_models("codex")
+    assert fake_sdks["codex_listings"] == 2
+
+
+@pytest.mark.asyncio
+async def test_a_request_that_waits_is_answered_within_the_budget_of_its_arrival(fake_sdks, monkeypatch) -> None:
+    fake_sdks["codex_slow"] = True
+    monkeypatch.setattr(models_module, "MODELS_TIMEOUT_S", 0.2)
+    loop = asyncio.get_running_loop()
+    first = asyncio.create_task(models_module.list_external_cli_models("codex"))
+    await asyncio.sleep(0.1)
+    arrived = loop.time()
+    with pytest.raises(ExternalCliLoginError) as raised:
+        await models_module.list_external_cli_models("codex")
+    assert raised.value.code == "TIMEOUT"
+    assert loop.time() - arrived < 0.2
+    with pytest.raises(ExternalCliLoginError):
+        await first
+    assert fake_sdks["codex_listings"] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_request_leaves_the_shared_listing_running(fake_sdks) -> None:
+    fake_sdks["codex_release"] = asyncio.Event()
+    first = asyncio.create_task(models_module.list_external_cli_models("codex"))
+    await asyncio.sleep(0)
+    second = asyncio.create_task(models_module.list_external_cli_models("codex"))
+    await asyncio.sleep(0)
+    first.cancel()
+    await asyncio.sleep(0)
+    fake_sdks["codex_release"].set()
+
+    assert [model["model"] for model in (await second)["models"]] == ["gpt-6-sol", "gpt-6-luna"]
+    assert first.cancelled()

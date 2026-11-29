@@ -3796,3 +3796,25 @@ async def test_external_cli_models_lists_the_models_the_cli_reports(monkeypatch)
     await channel.methods["external_cli.models"](object(), "r3", {"cli_agent": "gemini"}, "s")
     assert channel.responses[-1]["code"] == "BAD_REQUEST"
     assert calls == ["codex", "claude"]
+
+
+@pytest.mark.asyncio
+async def test_external_cli_models_exposes_the_managed_clis_first(monkeypatch):
+    # On a desktop Gateway just started, the listing is the first external-CLI request.
+    from agent_gateway.common import external_cli_models
+
+    order: list[str] = []
+    monkeypatch.setattr(
+        app_web_handlers, "_activate_managed_external_cli_paths_if_needed", lambda: order.append("activate"),
+    )
+
+    async def fake_list(cli_agent):
+        order.append(f"list {cli_agent}")
+        return {"cli_agent": cli_agent, "models": [{"model": "sonnet"}]}
+
+    monkeypatch.setattr(external_cli_models, "list_external_cli_models", fake_list)
+    channel = FakeWebChannel()
+    _register_web_handlers(WebHandlersBindParams(channel=channel))
+
+    await channel.methods["external_cli.models"](object(), "r1", {"cli_agent": "claude"}, "s")
+    assert order == ["activate", "list claude"]

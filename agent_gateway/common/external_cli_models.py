@@ -10,8 +10,10 @@ models of its ``/model`` picker. This module starts the CLI an External Harness
 session runs (``resolve_external_cli_login_path``), asks it, and stops it. The
 CLI runs on its own sign-in and configuration where the Gateway runs.
 
-One listing per CLI runs at a time. A CLI that does not answer within
-``MODELS_TIMEOUT_S`` fails the listing.
+One listing per CLI runs at a time: a request that arrives while a listing
+of its CLI runs gets that listing's answer, so every request is answered
+within ``MODELS_TIMEOUT_S`` of its arrival and one process runs per CLI. A CLI
+that does not answer within ``MODELS_TIMEOUT_S`` fails the listing.
 """
 
 from __future__ import annotations
@@ -27,7 +29,7 @@ logger = logging.getLogger(__name__)
 # Codex fetches the account's catalog before it answers, and falls back to the catalog it ships with.
 MODELS_TIMEOUT_S = 150.0
 _LABELS = {"claude": "Claude Code", "codex": "Codex"}
-_LOCKS: dict[str, asyncio.Lock] = {}
+_RUNNING: dict[str, asyncio.Task[list[dict[str, Any]]]] = {}
 
 
 class ExternalCliLoginError(Exception):
@@ -142,23 +144,42 @@ async def list_external_cli_models(cli_agent: str) -> dict[str, Any]:
     Raises:
         ExternalCliLoginError: ``BAD_REQUEST`` for another CLI, ``CLI_NOT_FOUND``
             when the CLI is not installed, ``TIMEOUT`` or ``MODELS_UNAVAILABLE``
-            when the CLI does not report its models.
+            when the CLI does not report its models or reports none it can run.
     """
     label = _LABELS.get(cli_agent)
     if label is None:
         raise ExternalCliLoginError(f"unsupported external cli agent: {cli_agent}")
-    cli_path = resolve_external_cli_login_path(cli_agent)
-    lister = _codex_models if cli_agent == "codex" else _claude_models
-    async with _LOCKS.setdefault(cli_agent, asyncio.Lock()):
-        try:
-            models = await asyncio.wait_for(lister(cli_path), MODELS_TIMEOUT_S)
-        except ExternalCliLoginError:
-            raise
-        except TimeoutError:
-            raise ExternalCliLoginError(f"{label} did not report its models in time.", "TIMEOUT") from None
-        except Exception as exc:
-            logger.warning("listing %s models failed: %s", cli_agent, exc)
-            raise ExternalCliLoginError(
-                f"{label} did not report its models: {type(exc).__name__}: {exc}", "MODELS_UNAVAILABLE"
-            ) from exc
+    running = _RUNNING.get(cli_agent)
+    if running is None or running.done() or running.get_loop() is not asyncio.get_running_loop():
+        cli_path = resolve_external_cli_login_path(cli_agent)
+        running = asyncio.ensure_future(_list_once(cli_agent, label, cli_path))
+        _RUNNING[cli_agent] = running
+        running.add_done_callback(lambda task: _forget(cli_agent, task))
+    # A request that is cancelled leaves the listing to the others that share it.
+    models = await asyncio.shield(running)
     return {"cli_agent": cli_agent, "models": models}
+
+
+def _forget(cli_agent: str, task: asyncio.Task[list[dict[str, Any]]]) -> None:
+    if _RUNNING.get(cli_agent) is task:
+        del _RUNNING[cli_agent]
+    if not task.cancelled():
+        task.exception()  # read here, so a listing nobody waits for any more logs nothing
+
+
+async def _list_once(cli_agent: str, label: str, cli_path: str) -> list[dict[str, Any]]:
+    lister = _codex_models if cli_agent == "codex" else _claude_models
+    try:
+        models = await asyncio.wait_for(lister(cli_path), MODELS_TIMEOUT_S)
+    except ExternalCliLoginError:
+        raise
+    except TimeoutError:
+        raise ExternalCliLoginError(f"{label} did not report its models in time.", "TIMEOUT") from None
+    except Exception as exc:
+        logger.warning("listing %s models failed: %s", cli_agent, exc)
+        raise ExternalCliLoginError(
+            f"{label} did not report its models: {type(exc).__name__}: {exc}", "MODELS_UNAVAILABLE"
+        ) from exc
+    if not models:
+        raise ExternalCliLoginError(f"{label} reported no model it can run.", "MODELS_UNAVAILABLE")
+    return models

@@ -2356,6 +2356,8 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
                 ws, req_id, ok=False, error="unsupported external cli agent", code="BAD_REQUEST"
             )
             return
+        # A frozen desktop Gateway exposes the managed CLIs and SDKs on its first external-CLI request.
+        _activate_managed_external_cli_paths_if_needed()
         try:
             payload = await list_external_cli_models(cli_agent)
         except ExternalCliLoginError as exc:
