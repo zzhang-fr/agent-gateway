@@ -537,6 +537,82 @@ async def test_a_prepared_package_that_is_abandoned_stops_once_with_its_modules(
         await runtime.shutdown()
 
 
+# A stop() that runs past a 0.2 s limit, then imports its own cleanup module.
+LATE_STOP_ENTRIES = {
+    "async": """\
+import asyncio
+
+
+class Extension:
+    def register(self, registrar):
+        async def handler(event, ops, next_handler):
+            return await next_handler(event)
+
+        registrar.register_event_handler("gateway.request", handler, {}, "user")
+
+    async def stop(self):
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.6)
+            from . import cleanup
+
+            cleanup.run("late")
+            raise
+
+
+def create_extension():
+    return Extension()
+""",
+    "thread": """\
+import time
+
+
+class Extension:
+    def register(self, registrar):
+        async def handler(event, ops, next_handler):
+            return await next_handler(event)
+
+        registrar.register_event_handler("gateway.request", handler, {}, "user")
+
+    def stop(self):
+        time.sleep(0.6)
+        from . import cleanup
+
+        cleanup.run("late")
+
+
+def create_extension():
+    return Extension()
+""",
+}
+
+
+@pytest.mark.parametrize("kind", ["async", "thread"])
+async def test_a_late_stop_keeps_its_modules_until_it_ends(tmp_path, kind):
+    log = tmp_path / "calls.log"
+    _package_zip(tmp_path, LATE_STOP_ENTRIES[kind], files={"cleanup.py": CLEANUP_HELPER.format(log=str(log))})
+    package = load_gateway_package(tmp_path / "src" / "demo.hooks" / "0.1.0")
+    runtime = await _runtime(tmp_path, lifecycle_timeout=0.2)
+    try:
+        runtime.abort(runtime.prepare(package))
+        began = time.monotonic()
+        await runtime.settle_package("demo.hooks")
+
+        # The Gateway stopped waiting at the limit; the hook still runs and its modules stay.
+        assert time.monotonic() - began < 0.5
+        assert all(name in sys.modules for name in package.module_names)
+        for _ in range(100):
+            if not any(name in sys.modules for name in package.module_names):
+                break
+            await asyncio.sleep(0.02)
+
+        assert _calls(log) == ["cleaned late"]
+        assert not any(name in sys.modules for name in package.module_names)
+    finally:
+        await runtime.shutdown()
+
+
 async def test_a_stop_that_waits_out_its_cancellation_is_still_bounded(tmp_path, caplog):
     runtime = await _runtime(tmp_path, lifecycle_timeout=0.2)
     manager = await _manager(tmp_path, runtime, False)
