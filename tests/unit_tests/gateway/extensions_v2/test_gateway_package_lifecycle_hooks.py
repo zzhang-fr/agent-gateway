@@ -8,6 +8,7 @@ import asyncio
 import json
 import logging
 import os
+import sys
 import time
 import zipfile
 from pathlib import Path
@@ -16,7 +17,7 @@ import pytest
 
 from agent_gateway.extensions_v2 import config as gateway_config
 from agent_gateway.extensions_v2.config import GatewayExtensionConfig, load_gateway_config
-from agent_gateway.extensions_v2.loader import LoadedPackage
+from agent_gateway.extensions_v2.loader import LoadedPackage, load_gateway_package
 from agent_gateway.extensions_v2.management.registry import GatewayPackageManager
 from agent_gateway.extensions_v2.registry import HandlerDeclaration
 from agent_gateway.extensions_v2.runtime import GatewayRuntime
@@ -513,6 +514,27 @@ async def test_a_stop_that_imports_its_own_module_finds_it(tmp_path, reported, o
         assert _calls(log) == ["cleaned 0.1.0"]
     finally:
         await _close(manager, runtime, reported)
+
+
+async def test_a_prepared_package_that_is_abandoned_stops_once_with_its_modules(tmp_path):
+    log = tmp_path / "calls.log"
+    _package_zip(tmp_path, IMPORTING_STOP_ENTRY, files={"cleanup.py": CLEANUP_HELPER.format(log=str(log))})
+    package = load_gateway_package(tmp_path / "src" / "demo.hooks" / "0.1.0")
+    runtime = await _runtime(tmp_path)
+    try:
+        prepared = runtime.prepare(package)
+
+        runtime.abort(prepared)
+        runtime.abort(prepared)
+        # stop() has not run yet; the modules it imports are still loaded.
+        assert package.module_names and all(name in sys.modules for name in package.module_names)
+        await runtime.settle_package("demo.hooks")
+
+        assert _calls(log) == ["cleaned 0.1.0"]
+        assert not any(name in sys.modules for name in package.module_names)
+        assert not runtime.is_active_package("demo.hooks")
+    finally:
+        await runtime.shutdown()
 
 
 async def test_a_stop_that_waits_out_its_cancellation_is_still_bounded(tmp_path, caplog):
