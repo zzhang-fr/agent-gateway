@@ -3198,6 +3198,28 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             label="session.plan_status",
         )
 
+    async def _session_permission_mode(ws, req_id, params, session_id, user_id=None):
+        """Set the permission mode of an External Harness session now, during its turn too.
+
+        Forwards ``SESSION_PERMISSION_MODE`` to the AgentServer, which keeps the
+        mode with the session's binding and gives it to the session's running
+        CLI at once.
+        """
+        from agent_gateway.common.protocol_methods import ReqMethod
+        from agent_gateway.routing.e2a_proxy import proxy_unary_request
+
+        await proxy_unary_request(
+            channel=channel,
+            agent_client=_resolve(agent_client),
+            ws=ws,
+            req_id=req_id,
+            params=params,
+            session_id=session_id,
+            user_id=user_id,
+            req_method=ReqMethod.SESSION_PERMISSION_MODE,
+            label="session.permission_mode",
+        )
+
     async def _session_create(ws, req_id, params, session_id, user_id=None):
         """创建一个新 session（在 agent/sessions 下创建一个新目录）。
 
@@ -5946,6 +5968,7 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
     channel.register_method("session.get_metadata", _session_get_metadata)
     channel.register_method("session.message.continue_queued", _session_message_continue_queued)
     channel.register_method("session.plan_status", _session_plan_status)
+    channel.register_method("session.permission_mode", _session_permission_mode)
     channel.register_method("session.rename", _session_rename)
     channel.register_method("session.pin", _session_pin)
 
