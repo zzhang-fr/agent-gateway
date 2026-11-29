@@ -25,6 +25,13 @@ def _manifest_path(root: Path) -> Path | None:
     return p if p.exists() else None
 
 
+def _manifest_strings(value: object) -> tuple[str, ...]:
+    """清单中的字符串列表：非列表视为空，去掉首尾空白与空项。"""
+    if not isinstance(value, list):
+        return ()
+    return tuple(str(item).strip() for item in value if str(item).strip())
+
+
 class BaseExtension(ABC):
     _metadata_cache: Optional[ExtensionMetadata] = None
     _extension_dir: Optional[Path] = None
@@ -102,6 +109,10 @@ class BaseExtension(ABC):
                 for item in data.get("frontend", [])
                 if isinstance(item, dict)
             ),
+            desktop_pages=_manifest_strings(data.get("desktop_pages")),
+            external_links=_manifest_strings(data.get("external_links")),
+            session_files=data.get("session_files") is True,
+            commands=data.get("commands") is True,
         )
 
     def _get_extension_dir(self) -> Optional[Path]:
