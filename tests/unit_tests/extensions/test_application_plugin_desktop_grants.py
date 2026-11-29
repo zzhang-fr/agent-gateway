@@ -88,3 +88,15 @@ async def test_malformed_grants_list_nothing(tmp_path: Path) -> None:
 
     for key in ("desktop_pages", "external_links", "session_files", "commands"):
         assert key not in item
+
+
+async def test_only_text_entries_of_a_grant_list_are_kept(tmp_path: Path) -> None:
+    root = _write_plugin(
+        tmp_path,
+        "mixed-plugin",
+        'external_links: ["https://example.com", 443, true, null, {"url": "https://other.example"}]',
+    )
+
+    item = await _listed(root)
+
+    assert item["external_links"] == ["https://example.com"]

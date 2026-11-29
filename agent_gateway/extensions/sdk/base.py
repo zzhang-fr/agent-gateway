@@ -26,10 +26,10 @@ def _manifest_path(root: Path) -> Path | None:
 
 
 def _manifest_strings(value: object) -> tuple[str, ...]:
-    """清单中的字符串列表：非列表视为空，去掉首尾空白与空项。"""
+    """清单中的字符串列表：非列表视为空；只取字符串项，去掉首尾空白与空项。"""
     if not isinstance(value, list):
         return ()
-    return tuple(str(item).strip() for item in value if str(item).strip())
+    return tuple(item.strip() for item in value if isinstance(item, str) and item.strip())
 
 
 class BaseExtension(ABC):
