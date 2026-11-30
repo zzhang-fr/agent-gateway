@@ -3818,3 +3818,54 @@ async def test_external_cli_models_exposes_the_managed_clis_first(monkeypatch):
 
     await channel.methods["external_cli.models"](object(), "r1", {"cli_agent": "claude"}, "s")
     assert order == ["activate", "list claude"]
+
+
+@pytest.mark.asyncio
+async def test_external_cli_login_methods_serve_the_cli_sign_in(monkeypatch):
+    from agent_gateway.common import external_cli_login
+
+    calls: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        app_web_handlers, "_activate_managed_external_cli_paths_if_needed", lambda: calls.append(("activate", "")),
+    )
+
+    class FakeLogins:
+        async def status(self, cli_agent):
+            calls.append(("status", cli_agent))
+            return {"cli_agent": cli_agent, "status": "none", "signed_in": False}
+
+        async def start(self, cli_agent):
+            calls.append(("start", cli_agent))
+            return {"cli_agent": cli_agent, "status": "waiting", "url": "https://claude.com/cai/oauth/authorize"}
+
+        async def submit_code(self, cli_agent, code):
+            calls.append(("submit_code", code))
+            raise external_cli_login.ExternalCliLoginError("not asking", "LOGIN_NOT_WAITING")
+
+        async def cancel(self, cli_agent):
+            calls.append(("cancel", cli_agent))
+            return {"cli_agent": cli_agent, "status": "none", "signed_in": False}
+
+    monkeypatch.setattr(external_cli_login, "external_cli_logins", lambda: FakeLogins())
+    channel = FakeWebChannel()
+    _register_web_handlers(WebHandlersBindParams(channel=channel))
+
+    await channel.methods["external_cli.login.start"](object(), "r1", {"cli_agent": "Claude"}, "s")
+    assert channel.responses[-1]["ok"] is True
+    assert channel.responses[-1]["payload"]["status"] == "waiting"
+    await channel.methods["external_cli.login.submit_code"](object(), "r2", {"cli_agent": "claude", "code": "c"}, "s")
+    assert channel.responses[-1]["ok"] is False
+    assert channel.responses[-1]["code"] == "LOGIN_NOT_WAITING"
+    await channel.methods["external_cli.login.submit_code"](object(), "r3", {"cli_agent": "claude", "code": 7}, "s")
+    await channel.methods["external_cli.login.cancel"](object(), "r4", {"cli_agent": "codex"}, "s")
+    assert channel.responses[-1]["ok"] is True
+    await channel.methods["external_cli.login.status"](object(), "r5", {"cli_agent": "codex"}, "s")
+    assert channel.responses[-1]["payload"]["signed_in"] is False
+    for req_id, params in (("r6", {"cli_agent": "gemini"}), ("r7", ["claude"]), ("r8", None)):
+        await channel.methods["external_cli.login.status"](object(), req_id, params, "s")
+        assert channel.responses[-1]["ok"] is False
+        assert channel.responses[-1]["code"] == "BAD_REQUEST"
+    assert calls == [
+        ("activate", ""), ("start", "claude"), ("activate", ""), ("submit_code", "c"), ("activate", ""),
+        ("submit_code", ""), ("activate", ""), ("cancel", "codex"), ("activate", ""), ("status", "codex"),
+    ]

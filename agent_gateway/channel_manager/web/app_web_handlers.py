@@ -2365,6 +2365,44 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             return
         await channel.send_response(ws, req_id, ok=True, payload=payload)
 
+    async def _external_cli_login_rpc(ws, req_id, params, operation):
+        """Serve one ``external_cli.login.*`` request: a CLI's own sign-in, run where the Gateway runs."""
+        from agent_gateway.common.external_cli_login import (
+            ExternalCliLoginError,
+            external_cli_login_kinds,
+            external_cli_logins,
+        )
+
+        cli_agent = str((params if isinstance(params, dict) else {}).get("cli_agent") or "").strip().lower()
+        if cli_agent not in external_cli_login_kinds():
+            await channel.send_response(
+                ws, req_id, ok=False, error="unsupported external cli agent", code="BAD_REQUEST"
+            )
+            return
+        # A frozen desktop Gateway exposes the managed CLIs and SDKs on its first external-CLI request.
+        _activate_managed_external_cli_paths_if_needed()
+        try:
+            payload = await operation(external_cli_logins(), cli_agent)
+        except ExternalCliLoginError as exc:
+            await channel.send_response(ws, req_id, ok=False, error=str(exc), code=exc.code)
+            return
+        await channel.send_response(ws, req_id, ok=True, payload=payload)
+
+    async def _external_cli_login_status(ws, req_id, params, session_id):
+        await _external_cli_login_rpc(ws, req_id, params, lambda logins, cli: logins.status(cli))
+
+    async def _external_cli_login_start(ws, req_id, params, session_id):
+        await _external_cli_login_rpc(ws, req_id, params, lambda logins, cli: logins.start(cli))
+
+    async def _external_cli_login_submit_code(ws, req_id, params, session_id):
+        code = params.get("code") if isinstance(params, dict) else None
+        await _external_cli_login_rpc(
+            ws, req_id, params, lambda logins, cli: logins.submit_code(cli, code if isinstance(code, str) else ""),
+        )
+
+    async def _external_cli_login_cancel(ws, req_id, params, session_id):
+        await _external_cli_login_rpc(ws, req_id, params, lambda logins, cli: logins.cancel(cli))
+
     async def _external_cli_validate_paths(ws, req_id, params, session_id):
         if not isinstance(params, dict):
             await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
@@ -5712,6 +5750,10 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
     channel.register_method("external_cli.detect", _external_cli_detect)
     channel.register_method("external_cli.validate_paths", _external_cli_validate_paths)
     channel.register_method("external_cli.models", _external_cli_models)
+    channel.register_method("external_cli.login.status", _external_cli_login_status)
+    channel.register_method("external_cli.login.start", _external_cli_login_start)
+    channel.register_method("external_cli.login.submit_code", _external_cli_login_submit_code)
+    channel.register_method("external_cli.login.cancel", _external_cli_login_cancel)
     channel.register_method("external_cli.prune_path_histories", _external_cli_prune_path_histories)
     channel.register_method("external_cli.codex_install_status", _external_cli_codex_install_status)
     channel.register_method("external_cli.install_status", _external_cli_install_status)
