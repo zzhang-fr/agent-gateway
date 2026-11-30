@@ -76,6 +76,15 @@ async def test_iframe_plugin_lists_its_links_files_and_commands(tmp_path: Path) 
     assert "desktop_pages" not in item
 
 
+async def test_a_plugin_without_grants_lists_none(tmp_path: Path) -> None:
+    root = _write_plugin(tmp_path, "plain-plugin", "")
+
+    item = await _listed(root)
+
+    for key in ("desktop_pages", "external_links", "session_files", "commands"):
+        assert key not in item
+
+
 async def test_malformed_grants_list_nothing(tmp_path: Path) -> None:
     root = _write_plugin(
         tmp_path,
