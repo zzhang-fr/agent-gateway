@@ -172,6 +172,8 @@ Gateway 进程被强制结束（如 `SIGKILL`）时不会调用 `stop()`，包�
 | `deny` | `error` | 以失败结果应答，跳过原生分发 |
 | 其他 | — | 等同 `forward` |
 
+`consume` 应答 `chat.send` 后，若该会话没有正在执行的轮次（`is_session_busy` 为假），宿主再向该帧的连接发送一条 `chat.processing_status`（`session_id`、帧的 `request_id`、`is_processing: false`、`is_complete: true`）。前端发送消息时把会话标为忙碌，收到这条事件才释放；被消费的消息不启动轮次，不会有别的结束事件。
+
 `params` 冻结为只读映射；`session_id` 从 params 的 `session_id` 提取；`headers` 来自浏览器帧的 `request_context.headers`，键统一小写。
 
 完整 `request_context` 独立保留，不合并进 `params`。`webui.dispatch` 同样先经过 USER 请求策略；
