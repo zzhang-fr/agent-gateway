@@ -10,6 +10,7 @@ from agent_gateway.extensions.sdk.application_plugin import (
     ApplicationPluginExtension,
     WebSocketRouteContribution,
 )
+from agent_gateway.extensions.types import ExtensionMetadata
 
 
 APPLICATION_PLUGIN_API_PREFIX = "/api/application-plugins"
@@ -19,6 +20,20 @@ def _plugins(registry: ExtensionRegistry | None) -> tuple[ApplicationPluginExten
     if registry is None:
         return ()
     return registry.get_application_plugins()
+
+
+def _desktop_grants(metadata: ExtensionMetadata) -> dict[str, Any]:
+    """The desktop actions a plugin's iframe page may ask for, as its manifest names them."""
+    grants: dict[str, Any] = {}
+    if metadata.desktop_pages:
+        grants["desktop_pages"] = list(metadata.desktop_pages)
+    if metadata.external_links:
+        grants["external_links"] = list(metadata.external_links)
+    if metadata.session_files:
+        grants["session_files"] = True
+    if metadata.commands:
+        grants["commands"] = True
+    return grants
 
 
 def application_plugin_manifest(registry: ExtensionRegistry | None) -> dict[str, Any]:
@@ -57,6 +72,8 @@ def application_plugin_manifest(registry: ExtensionRegistry | None) -> dict[str,
                 "component": contribution.component,
                 "position": contribution.position,
             }
+            if contribution.render_mode == "iframe":
+                item.update(_desktop_grants(metadata))
             if contribution.entrypoint:
                 item["entry_url"] = (
                     f"{APPLICATION_PLUGIN_API_PREFIX}/{plugin_id}/assets/"

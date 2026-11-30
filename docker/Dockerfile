@@ -5,10 +5,11 @@ USER root
 
 ARG AGENT_CORE_REPOS=https://gitcode.com/openJiuwen/agent-core.git
 ARG AGENT_CORE_COMMIT=f3f8f576164cc405c046e43079c8ad00ee17f0c4
-ARG AGENT_PROTOCOL_REPOS=https://gitcode.com/openJiuwen/agent-protocol.git
-# 2bc6e46：协议仓把 e2a/ 迁到 openjiuwen-e2a/，并带上 MULTIMODAL_* 枚举；
-# 旧 d3d1681 + subdirectory=e2a 缺这些字段，gateway 启动会 AttributeError。
-ARG AGENT_PROTOCOL_COMMIT=2bc6e46dedd0336e550a44be39303a2b7650959e
+ARG AGENT_PROTOCOL_REPOS=https://github.com/zzhang-fr/agent-protocol.git
+# 与 pyproject.toml 的 openjiuwen-e2a 版本一致：ExtensionMetadata 需带
+# desktop_pages / external_links / session_files / commands 四个字段，
+# 旧版本构造时会抛 TypeError。
+ARG AGENT_PROTOCOL_COMMIT=124215b6dbfaa1020f908ee8c5a67a702a9828b9
 ARG AGENT_RUNTIME_REPOS=https://gitcode.com/openJiuwen/agent-runtime.git
 ARG AGENT_RUNTIME_BRANCH=develop
 ARG PIP_EXTRA_ARGS="-i https://mirrors.aliyun.com/pypi/simple/"
