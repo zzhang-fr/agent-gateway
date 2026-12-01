@@ -21,8 +21,12 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-import shutil
 from typing import Any
+
+from agent_gateway.common.external_cli_login import (
+    ExternalCliLoginError,
+    resolve_external_cli_login_path,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -30,46 +34,6 @@ logger = logging.getLogger(__name__)
 MODELS_TIMEOUT_S = 150.0
 _LABELS = {"claude": "Claude Code", "codex": "Codex"}
 _RUNNING: dict[str, asyncio.Task[list[dict[str, Any]]]] = {}
-
-
-class ExternalCliLoginError(Exception):
-    """A listing that cannot be served; ``code`` is the WebChannel error code."""
-
-    def __init__(self, message: str, code: str = "BAD_REQUEST") -> None:
-        super().__init__(message)
-        self.code = code
-
-
-def resolve_external_cli_login_path(cli_agent: str) -> str:
-    """Return the CLI an External Harness session of ``cli_agent`` runs.
-
-    The configured ``cli_path`` comes first, then the CLI bundled with the
-    provider's SDK, then the one on ``PATH``.
-
-    Raises:
-        ExternalCliLoginError: With code ``CLI_NOT_FOUND`` when there is none.
-    """
-    from agent_gateway.common.config import EXTERNAL_CLI_AGENTS_CONFIG_PATH, get_config
-    from agent_gateway.common.config_panel.config_set_handlers import (
-        external_cli_managed_cli_path,
-    )
-    from agent_gateway.common.windows_cli_paths import resolve_preserved_cli_path
-
-    configured = ""
-    entries: Any = get_config()
-    for segment in EXTERNAL_CLI_AGENTS_CONFIG_PATH:
-        entries = entries.get(segment) if isinstance(entries, dict) else None
-    for entry in entries if isinstance(entries, list) else []:
-        if isinstance(entry, dict) and entry.get("cli_agent") == cli_agent:
-            configured = str(entry.get("cli_path") or "").strip()
-    found = (
-        resolve_preserved_cli_path(configured)
-        if configured
-        else external_cli_managed_cli_path(cli_agent) or shutil.which(cli_agent) or ""
-    )
-    if not found or not os.path.isfile(found):
-        raise ExternalCliLoginError(f"{_LABELS.get(cli_agent, cli_agent)} is not installed here.", "CLI_NOT_FOUND")
-    return found
 
 
 def external_cli_model_kinds() -> tuple[str, ...]:

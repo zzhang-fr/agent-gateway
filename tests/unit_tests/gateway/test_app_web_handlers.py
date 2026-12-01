@@ -3818,3 +3818,140 @@ async def test_external_cli_models_exposes_the_managed_clis_first(monkeypatch):
 
     await channel.methods["external_cli.models"](object(), "r1", {"cli_agent": "claude"}, "s")
     assert order == ["activate", "list claude"]
+
+
+_DESKTOP_ORIGIN = "http://127.0.0.1:5173"
+_DESKTOP_TOKEN = "launch-token-of-this-desktop"
+
+
+def _desktop_headers(origin=_DESKTOP_ORIGIN, cookie=f"theme=dark; __wsdt5173={_DESKTOP_TOKEN}", **extra):
+    headers = {"origin": origin, "Cookie": cookie, **extra}
+    return {key: value for key, value in headers.items() if value is not None}
+
+
+def _owner_browser(**changes):
+    """The desktop window's connection: loopback peer and socket, no proxy, the desktop page's Origin and cookie."""
+    fields = {
+        "remote_address": ("127.0.0.1", 52000),
+        "local_address": ("127.0.0.1", 19000),
+        "request_headers": _desktop_headers(),
+    }
+    fields.update(changes)
+    return SimpleNamespace(**fields)
+
+
+def _bind_external_cli_logins(monkeypatch, client=None):
+    import hashlib
+
+    from agent_gateway.common import external_cli_login
+
+    # What the desktop launcher gives the Gateway: the page's origin and the SHA-256 of the cookie's token.
+    monkeypatch.setenv("JIUWENSWARM_DESKTOP_OWNER_ORIGIN", _DESKTOP_ORIGIN)
+    monkeypatch.setenv("JIUWENSWARM_DESKTOP_TOKEN_SHA256", hashlib.sha256(_DESKTOP_TOKEN.encode()).hexdigest())
+    calls: list[tuple] = []
+    monkeypatch.setattr(
+        app_web_handlers, "_activate_managed_external_cli_paths_if_needed", lambda: calls.append(("activate",)),
+    )
+
+    class FakeLogins:
+        async def status(self, cli_agent, initiator):
+            calls.append(("status", cli_agent, initiator))
+            return {"cli_agent": cli_agent, "status": "none", "signed_in": False}
+
+        async def start(self, cli_agent, initiator):
+            calls.append(("start", cli_agent, initiator))
+            return {"cli_agent": cli_agent, "status": "waiting", "url": "https://claude.com/cai/oauth/authorize"}
+
+        async def submit_code(self, cli_agent, code, initiator):
+            calls.append(("submit_code", code, initiator))
+            raise external_cli_login.ExternalCliLoginError("not asking", "LOGIN_NOT_WAITING")
+
+        async def cancel(self, cli_agent, initiator):
+            calls.append(("cancel", cli_agent, initiator))
+            return {"cli_agent": cli_agent, "status": "none", "signed_in": False}
+
+    monkeypatch.setattr(external_cli_login, "external_cli_logins", lambda: FakeLogins())
+    channel = FakeWebChannel()
+    channel.config = SimpleNamespace(host="127.0.0.1")
+    _register_web_handlers(WebHandlersBindParams(
+        channel=channel, agent_client=WebSocketAgentServerClient() if client is None else client,
+    ))
+    return channel, calls
+
+
+@pytest.mark.asyncio
+async def test_external_cli_login_methods_serve_the_cli_sign_in(monkeypatch):
+    channel, calls = _bind_external_cli_logins(monkeypatch)
+    ws = _owner_browser()
+
+    await channel.methods["external_cli.login.start"](ws, "r1", {"cli_agent": "Claude"}, "s")
+    assert channel.responses[-1]["ok"] is True
+    assert channel.responses[-1]["payload"]["status"] == "waiting"
+    await channel.methods["external_cli.login.submit_code"](ws, "r2", {"cli_agent": "claude", "code": "c"}, "s")
+    assert channel.responses[-1]["ok"] is False
+    assert channel.responses[-1]["code"] == "LOGIN_NOT_WAITING"
+    await channel.methods["external_cli.login.submit_code"](ws, "r3", {"cli_agent": "claude", "code": 7}, "s")
+    await channel.methods["external_cli.login.cancel"](ws, "r4", {"cli_agent": "codex"}, "s")
+    assert channel.responses[-1]["ok"] is True
+    await channel.methods["external_cli.login.status"](ws, "r5", {"cli_agent": "codex"}, "s")
+    assert channel.responses[-1]["payload"]["signed_in"] is False
+    for req_id, params in (("r6", {"cli_agent": "gemini"}), ("r7", ["claude"]), ("r8", None)):
+        await channel.methods["external_cli.login.status"](ws, req_id, params, "s")
+        assert channel.responses[-1]["ok"] is False
+        assert channel.responses[-1]["code"] == "BAD_REQUEST"
+    # Each call names its connection as the sign-in's initiator.
+    assert calls == [
+        ("activate",), ("start", "claude", ws), ("activate",), ("submit_code", "c", ws), ("activate",),
+        ("submit_code", "", ws), ("activate",), ("cancel", "codex", ws), ("activate",), ("status", "codex", ws),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "remote peer", "remote socket", "forwarded", "remote origin", "no origin", "remote agent server", "enterprise",
+        "another local page with the cookie", "local page without the cookie", "wrong cookie",
+        "not a desktop launch", "the digest as the cookie",
+    ],
+)
+async def test_external_cli_login_methods_serve_only_the_host_owner(monkeypatch, case):
+    client = SimpleNamespace(server_ready=True) if case == "remote agent server" else None
+    channel, calls = _bind_external_cli_logins(monkeypatch, client)
+    if case == "enterprise":
+        monkeypatch.setattr(app_web_handlers, "_is_enterprise_edition", lambda: True)
+    if case == "not a desktop launch":
+        monkeypatch.delenv("JIUWENSWARM_DESKTOP_OWNER_ORIGIN")
+        monkeypatch.delenv("JIUWENSWARM_DESKTOP_TOKEN_SHA256")
+    ws = {
+        "remote peer": lambda: _owner_browser(remote_address=("192.0.2.10", 52000)),
+        "remote socket": lambda: _owner_browser(local_address=("192.0.2.1", 19000)),
+        "forwarded": lambda: _owner_browser(request_headers=_desktop_headers(**{"X-Forwarded-For": "192.0.2.10"})),
+        "remote origin": lambda: _owner_browser(request_headers=_desktop_headers(origin="https://example.invalid")),
+        "no origin": lambda: _owner_browser(request_headers=_desktop_headers(origin=None)),
+        # A local page, such as another program's page on this machine, as the same browser sends the cookie to
+        # every port of 127.0.0.1.
+        "another local page with the cookie": lambda: _owner_browser(
+            request_headers=_desktop_headers(origin="http://127.0.0.1:3000"),
+        ),
+        # The desktop page's address opened in any other browser, such as another account's on a shared machine.
+        "local page without the cookie": lambda: _owner_browser(request_headers=_desktop_headers(cookie=None)),
+        "wrong cookie": lambda: _owner_browser(request_headers=_desktop_headers(cookie="__wsdt5173=guess")),
+        # What a program started by the Gateway can read from its environment.
+        "the digest as the cookie": lambda: _owner_browser(request_headers=_desktop_headers(
+            cookie=f"__wsdt5173={os.environ['JIUWENSWARM_DESKTOP_TOKEN_SHA256']}",
+        )),
+    }.get(case, _owner_browser)()
+
+    for method, params in (
+        ("status", {"cli_agent": "claude"}),
+        ("start", {"cli_agent": "claude"}),
+        ("submit_code", {"cli_agent": "claude", "code": "c"}),
+        ("cancel", {"cli_agent": "claude"}),
+        ("status", {"cli_agent": "gemini"}),
+    ):
+        await channel.methods[f"external_cli.login.{method}"](ws, "r", params, "s")
+        assert channel.responses[-1]["ok"] is False
+        assert channel.responses[-1]["code"] == "FORBIDDEN"
+    # Refused before the CLI paths or the sign-ins are touched.
+    assert calls == []
