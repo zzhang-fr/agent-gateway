@@ -430,3 +430,76 @@ async def test_unknown_route_falls_back_to_forward(tmp_path):
     assert visited is False
     assert params == {"k": 1}
     assert channel.responses == []
+
+
+class EventChannel(FakeChannel):
+    """A channel that also sends events and knows which sessions run a turn."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.events: list[tuple[str, dict]] = []
+        self.busy: set[str] = set()
+
+    async def send_event(self, ws, event, payload, *, seq=None, stream_id=None):
+        self.events.append((event, dict(payload)))
+
+    def is_session_busy(self, session_id):
+        return session_id in self.busy
+
+
+async def _routing_handler(event, ops, next_handler):
+    """Answer a frame as its ``route`` parameter asks, and let the others on."""
+    route = event.event_input.params.get("route")
+    if route == "consume":
+        return GatewayRequestOutput(handled=True, route="consume", response={"answered": True})
+    if route == "deny":
+        return GatewayRequestOutput(handled=True, route="deny", error={"code": "NO", "message": "no"})
+    return await next_handler(event)
+
+
+async def test_a_consumed_chat_send_ends_its_turn_for_the_connection(tmp_path):
+    channel = EventChannel()
+    runtime = await _runtime(tmp_path, channel)
+
+    runtime.publish(_package(_routing_handler))
+    try:
+        ws = _ws()
+        visited, _ = await runtime.intercept(ws, "m1", "chat.send", {"session_id": "s1", "route": "consume"})
+        assert visited is True
+        assert channel.responses[-1]["ok"] is True
+        assert channel.events == [
+            (
+                "chat.processing_status",
+                {
+                    "session_id": "s1",
+                    "request_id": "m1",
+                    "is_processing": False,
+                    "is_complete": True,
+                    "consumed": True,
+                },
+            )
+        ]
+
+        channel.events.clear()
+        await runtime.intercept(ws, "m2", "chat.send", {"session_id": "s1", "route": "deny"})
+        await runtime.intercept(ws, "m3", "chat.send", {"session_id": "s1"})
+        await runtime.intercept(ws, "m4", "config.get", {"session_id": "s1", "route": "consume"})
+        await runtime.intercept(ws, "m5", "chat.send", {"route": "consume"})
+        assert channel.events == []
+    finally:
+        await runtime.shutdown()
+
+
+async def test_a_consumed_chat_send_leaves_a_running_turn_busy(tmp_path):
+    channel = EventChannel()
+    runtime = await _runtime(tmp_path, channel)
+
+    runtime.publish(_package(_routing_handler))
+    try:
+        ws = _ws()
+        channel.busy.add("running")
+        await runtime.intercept(ws, "m1", "chat.send", {"session_id": "running", "route": "consume"})
+        await runtime.intercept(ws, "m2", "chat.send", {"session_id": "idle", "route": "consume"})
+        assert [payload["session_id"] for _, payload in channel.events] == ["idle"]
+    finally:
+        await runtime.shutdown()

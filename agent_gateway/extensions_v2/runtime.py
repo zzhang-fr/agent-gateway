@@ -712,6 +712,8 @@ class GatewayRuntime:
             return False, params
         if route is GatewayRoute.CONSUME:
             await self._respond(ws, req_id, ok=True, payload=result.response)
+            if request.method == "chat.send":
+                await self._end_consumed_turn(ws, req_id, request.session_id)
             return True, params
         if route is GatewayRoute.DENY:
             await self._respond(ws, req_id, ok=False, error=result.error)
@@ -767,6 +769,44 @@ class GatewayRuntime:
             if isinstance(raw_message, str) and raw_message:
                 message = raw_message
         await send(ws, req_id, ok=ok, payload=dict(payload or {}), error=message, code=code)
+
+    async def _end_consumed_turn(self, ws: Any, req_id: str, session_id: str | None) -> None:
+        """Tell the frame's connection that a consumed ``chat.send`` started no turn.
+
+        A web client marks the chat busy when it sends ``chat.send`` and frees it on a
+        ``chat.processing_status`` that says it is not processing. A consumed message
+        starts no turn, so no such event would come. The event names the frame's
+        ``request_id`` and carries ``consumed: true``: it closes that request only, and
+        a client frees the chat with it only while the chat still waits on that request.
+        A session the busy map shows running a turn gets no event: that turn sends its
+        own closing status. The busy map follows processing events, so a turn admitted
+        before its first event is not seen; the request id covers that order.
+        """
+
+        send = getattr(self.channel, "send_event", None)
+        if not session_id or not callable(send):
+            return
+        busy = getattr(self.channel, "is_session_busy", None)
+        try:
+            if callable(busy) and busy(session_id):
+                return
+            await send(
+                ws,
+                "chat.processing_status",
+                {
+                    "session_id": session_id,
+                    "request_id": req_id,
+                    "is_processing": False,
+                    "is_complete": True,
+                    "consumed": True,
+                },
+            )
+        except Exception as exc:  # noqa: BLE001 - the reply stands; the chat stays busy
+            logger.warning(
+                "[GatewayExtensions] closing status of a consumed chat.send failed: session=%s err=%s",
+                session_id,
+                exc,
+            )
 
     # ── trigger point: disconnect ─────────────────────────────────────────
 
