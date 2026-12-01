@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
+import hmac
 import importlib.metadata
 import importlib.util
 import json
@@ -23,7 +25,7 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 try:
     import psutil as _psutil
@@ -2368,10 +2370,9 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
     async def _external_cli_login_rpc(ws, req_id, params, operation):
         """Serve one ``external_cli.login.*`` request: a CLI's own sign-in, run where the Gateway runs.
 
-        The sign-in runs with the Gateway's account and home folder, so only the host's owner may reach it: a
-        personal Gateway with the local AgentServer, asked by a browser on the same machine through no proxy (the
-        rule of the local cron list). Anyone else gets ``FORBIDDEN`` before the sign-ins are touched. The
-        connection is the sign-in's initiator.
+        The sign-in runs with the Gateway's account and home folder, so only the host's owner may reach it: the
+        desktop window of this launch (``_is_desktop_owner_window``). Anyone else gets ``FORBIDDEN`` before the
+        sign-ins are touched. The connection is the sign-in's initiator.
         """
         from agent_gateway.common.external_cli_login import (
             ExternalCliLoginError,
@@ -2379,9 +2380,9 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             external_cli_logins,
         )
 
-        if _is_enterprise_edition() or not _is_local_owner_browser(ws, _resolve(agent_client)):
+        if _is_enterprise_edition() or not _is_desktop_owner_window(ws, _resolve(agent_client)):
             await channel.send_response(
-                ws, req_id, ok=False, error="only the host's owner may sign a CLI in", code="FORBIDDEN"
+                ws, req_id, ok=False, error="only the host owner's desktop window may sign a CLI in", code="FORBIDDEN"
             )
             return
         cli_agent = str((params if isinstance(params, dict) else {}).get("cli_agent") or "").strip().lower()
@@ -5293,6 +5294,31 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             return origin.scheme in {"http", "https"} and origin.hostname in loopback
         except ValueError:
             return False
+
+    def _is_desktop_owner_window(ws, client) -> bool:
+        """Whether ``ws`` is the desktop window of this launch: the owner's own browser (``_is_local_owner_browser``)
+        on the desktop page's exact ``Origin``, holding the launch's desktop cookie.
+
+        The desktop launcher makes a new token for each launch. The desktop window trades it for an HttpOnly cookie
+        on its first page load. The launcher gives the Gateway the page's origin and the SHA-256 of the token
+        (``JIUWENSWARM_DESKTOP_OWNER_ORIGIN``, ``JIUWENSWARM_DESKTOP_TOKEN_SHA256``), so nothing the Gateway runs can
+        rebuild the cookie. Without both, no connection qualifies.
+        """
+        origin = os.environ.get("JIUWENSWARM_DESKTOP_OWNER_ORIGIN", "").strip()
+        digest = os.environ.get("JIUWENSWARM_DESKTOP_TOKEN_SHA256", "").strip().lower()
+        if not origin or len(digest) != 64 or not _is_local_owner_browser(ws, client):
+            return False
+        headers = getattr(ws, "request_headers", None)
+        if (get_header_value(headers, "Origin") or "").strip() != origin:
+            return False
+        for part in (get_header_value(headers, "Cookie") or "").split(";"):
+            _, separator, value = part.strip().partition("=")
+            if not separator or not value:
+                continue
+            candidate = hashlib.sha256(unquote(value).encode("utf-8")).hexdigest()
+            if hmac.compare_digest(candidate, digest):
+                return True
+        return False
 
     def _personal_cron_app_ids() -> set[str]:
         cm = _resolve(channel_manager)

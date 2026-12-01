@@ -79,6 +79,13 @@ DESKTOP_BROWSER_PRESERVED_ENV_KEYS = (
 )
 ELECTRON_ENV_FLAG = "JIUWENSWARM_ELECTRON"
 
+# What the desktop launcher tells the Gateway about its window (the page's origin, the SHA-256 of the launch's
+# desktop token). The launcher alone sets them: under a session flag, a value in .env never stands in for them.
+DESKTOP_OWNER_ENV_KEYS = (
+    "JIUWENSWARM_DESKTOP_OWNER_ORIGIN",
+    "JIUWENSWARM_DESKTOP_TOKEN_SHA256",
+)
+
 # Flag set by jiuwenswarm-start when it injects the resolved port group into
 # child env. Mirrors JIUWENSWARM_DESKTOP=1 for the CLI launcher path.
 CLI_PORTS_ENV_FLAG = "JIUWENSWARM_CLI_PORTS"
@@ -100,7 +107,8 @@ def load_dotenv_runtime(dotenv_path: str | Path | None, *, override: bool = True
     ``DESKTOP_PRESERVED_ENV_KEYS`` already present in ``os.environ`` are
     restored after loading so the launcher's resolved port group survives
     ``override=True``. Electron launches additionally restore
-    ``DESKTOP_BROWSER_PRESERVED_ENV_KEYS``.
+    ``DESKTOP_BROWSER_PRESERVED_ENV_KEYS``. ``DESKTOP_OWNER_ENV_KEYS`` keep exactly what the launcher gave:
+    its value, or no value.
 
     Also drops ``AGENT_SERVER_URL`` in those modes: Gateway prefers that URL
     over ``AGENT_SERVER_PORT``, so a stale value from .env/shell would bypass
@@ -118,9 +126,15 @@ def load_dotenv_runtime(dotenv_path: str | Path | None, *, override: bool = True
         if preserve
         else {}
     )
+    owner = {k: os.environ.get(k) for k in DESKTOP_OWNER_ENV_KEYS} if preserve else {}
     loaded = load_dotenv(dotenv_path=dotenv_path, override=override)
     if saved:
         os.environ.update(saved)
+    for key, value in owner.items():
+        if value is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = value
     if preserve:
         os.environ.pop("AGENT_SERVER_URL", None)
     return loaded

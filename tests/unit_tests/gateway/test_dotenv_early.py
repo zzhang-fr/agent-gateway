@@ -176,3 +176,21 @@ def test_desktop_ports_survive_override_and_url_is_dropped(
     assert os.environ["WEB_PORT"] == "20000"
     assert os.environ["GATEWAY_PORT"] == "20001"
     assert "AGENT_SERVER_URL" not in os.environ
+
+
+def test_desktop_launch_keeps_exactly_the_launchers_window_values(tmp_path: Path, monkeypatch) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "JIUWENSWARM_DESKTOP_OWNER_ORIGIN=http://127.0.0.1:3000\n"
+        f"JIUWENSWARM_DESKTOP_TOKEN_SHA256={'0' * 64}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("JIUWENSWARM_DESKTOP", "1")
+    monkeypatch.setenv("JIUWENSWARM_DESKTOP_OWNER_ORIGIN", "http://127.0.0.1:5173")
+    monkeypatch.delenv("JIUWENSWARM_DESKTOP_TOKEN_SHA256", raising=False)
+
+    load_dotenv_runtime(env_file, override=True)
+
+    # The launcher's origin stays, and the digest it did not give is not taken from .env.
+    assert os.environ["JIUWENSWARM_DESKTOP_OWNER_ORIGIN"] == "http://127.0.0.1:5173"
+    assert "JIUWENSWARM_DESKTOP_TOKEN_SHA256" not in os.environ
