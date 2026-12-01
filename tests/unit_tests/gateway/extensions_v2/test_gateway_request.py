@@ -470,7 +470,13 @@ async def test_a_consumed_chat_send_ends_its_turn_for_the_connection(tmp_path):
         assert channel.events == [
             (
                 "chat.processing_status",
-                {"session_id": "s1", "request_id": "m1", "is_processing": False, "is_complete": True},
+                {
+                    "session_id": "s1",
+                    "request_id": "m1",
+                    "is_processing": False,
+                    "is_complete": True,
+                    "consumed": True,
+                },
             )
         ]
 

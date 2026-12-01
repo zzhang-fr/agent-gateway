@@ -775,8 +775,12 @@ class GatewayRuntime:
 
         A web client marks the chat busy when it sends ``chat.send`` and frees it on a
         ``chat.processing_status`` that says it is not processing. A consumed message
-        starts no turn, so no such event would come. A session that runs a turn keeps
-        its busy mark: that turn sends its own closing status.
+        starts no turn, so no such event would come. The event names the frame's
+        ``request_id`` and carries ``consumed: true``: it closes that request only, and
+        a client frees the chat with it only while the chat still waits on that request.
+        A session the busy map shows running a turn gets no event: that turn sends its
+        own closing status. The busy map follows processing events, so a turn admitted
+        before its first event is not seen; the request id covers that order.
         """
 
         send = getattr(self.channel, "send_event", None)
@@ -794,6 +798,7 @@ class GatewayRuntime:
                     "request_id": req_id,
                     "is_processing": False,
                     "is_complete": True,
+                    "consumed": True,
                 },
             )
         except Exception as exc:  # noqa: BLE001 - the reply stands; the chat stays busy
