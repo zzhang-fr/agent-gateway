@@ -13,7 +13,11 @@ state. The CLI writes the sign-in where it reads it, so the next session of an
 agent server on the same machine and account runs on it.
 
 One sign-in per CLI runs at a time. A sign-in nobody finishes ends after
-``LOGIN_TIMEOUT_S``.
+``LOGIN_TIMEOUT_S``. Each sign-in belongs to the client that started it (its
+``initiator``, the WebChannel connection): only that client sees its link and
+device code, types the code, cancels it or reads how it ended. Another client
+sees that a sign-in runs; starting one from it stops the running one and starts
+its own. The WebChannel admits only the host's owner to these requests.
 """
 
 from __future__ import annotations
@@ -171,8 +175,9 @@ async def read_external_cli_auth(cli_agent: str) -> dict[str, Any]:
 class _CliLogin:
     """One sign-in in progress: the CLI's output line by line, and a way to type the code it asks for."""
 
-    def __init__(self, cli_agent: str) -> None:
+    def __init__(self, cli_agent: str, initiator: object) -> None:
         self.cli_agent = cli_agent
+        self.initiator = initiator
         self.spec = _spec(cli_agent)
         self.started_at = time.time()
         self.lines: deque[str] = deque(maxlen=60)
@@ -354,15 +359,18 @@ class ExternalCliLogins:
     def _lock(self, cli_agent: str) -> asyncio.Lock:
         return self._locks.setdefault(cli_agent, asyncio.Lock())
 
-    async def status(self, cli_agent: str) -> dict[str, Any]:
-        """Return the sign-in state of ``cli_agent``.
+    async def status(self, cli_agent: str, initiator: object) -> dict[str, Any]:
+        """Return the sign-in state of ``cli_agent`` as ``initiator`` sees it.
 
         ``status`` is ``none`` (no sign-in runs), ``starting``, ``waiting``
         (the link is shown), ``done`` or ``failed``. ``url`` is the sign-in
         page, ``user_code`` Codex's device code, ``wants_code`` whether Claude
         Code asks for the pasted code, ``message`` the CLI's last lines of a
         failed sign-in, and ``signed_in`` and ``auth_method`` what the CLI's
-        status command reports.
+        status command reports. ``started_here`` says whether ``initiator``
+        started the sign-in; for another client ``url``, ``user_code``,
+        ``wants_code`` and ``message`` stay empty, and a sign-in that ended
+        reads as the CLI's status.
         """
         spec = _spec(cli_agent)
         state: dict[str, Any] = {
@@ -372,20 +380,19 @@ class ExternalCliLogins:
             "user_code": "",
             "wants_code": False,
             "message": "",
+            "started_here": False,
         }
         run = self._runs.get(cli_agent)
+        mine = run is not None and run.initiator is initiator
         if run is not None and not run.done:
-            state.update(
-                status="waiting" if run.link() else "starting",
-                url=run.link(),
-                user_code=run.device_code(),
-                wants_code=run.wants_code(),
-                signed_in=False,
-                auth_method="none",
-            )
+            state.update(status="waiting" if run.link() else "starting", signed_in=False, auth_method="none")
+            if mine:
+                state.update(
+                    url=run.link(), user_code=run.device_code(), wants_code=run.wants_code(), started_here=True,
+                )
             return state
         state.update(await read_external_cli_auth(cli_agent))
-        if run is not None:
+        if run is not None and mine:
             self._runs.pop(cli_agent, None)
             await run.cancel()
             succeeded = run.returncode == 0 and state["signed_in"]
@@ -395,8 +402,11 @@ class ExternalCliLogins:
             )
         return state
 
-    async def start(self, cli_agent: str) -> dict[str, Any]:
-        """Start the CLI's sign-in, or return the one already running."""
+    async def start(self, cli_agent: str, initiator: object) -> dict[str, Any]:
+        """Start the CLI's sign-in for ``initiator``, or return the one it already runs.
+
+        A sign-in another client started is stopped first.
+        """
         spec = _spec(cli_agent)
         if spec.terminal and os.name == "nt":
             command = " ".join((cli_agent, *spec.login))
@@ -406,10 +416,11 @@ class ExternalCliLogins:
             )
         async with self._lock(cli_agent):
             run = self._runs.get(cli_agent)
-            if run is None or run.done:
+            if run is None or run.done or run.initiator is not initiator:
                 if run is not None:
+                    self._runs.pop(cli_agent, None)
                     await run.cancel()
-                run = _CliLogin(cli_agent)
+                run = _CliLogin(cli_agent, initiator)
                 try:
                     await run.start(resolve_external_cli_login_path(cli_agent))
                 except OSError as exc:
@@ -421,9 +432,19 @@ class ExternalCliLogins:
         deadline = time.monotonic() + _LINK_WAIT_S
         while not run.link() and not run.done and time.monotonic() < deadline:
             await asyncio.sleep(0.05)
-        return await self.status(cli_agent)
+        return await self.status(cli_agent, initiator)
 
-    async def submit_code(self, cli_agent: str, code: str) -> dict[str, Any]:
+    def _own(self, cli_agent: str, initiator: object) -> _CliLogin | None:
+        """The sign-in of ``cli_agent``; one another client started is refused."""
+        run = self._runs.get(cli_agent)
+        if run is not None and run.initiator is not initiator:
+            raise ExternalCliLoginError(
+                f"Another window started this {_spec(cli_agent).label} sign-in. Start it again here.",
+                "LOGIN_STARTED_ELSEWHERE",
+            )
+        return run
+
+    async def submit_code(self, cli_agent: str, code: str, initiator: object) -> dict[str, Any]:
         """Type the code the browser showed into the CLI and wait for its answer.
 
         The code is one line of printable text, at most ``_CODE_LIMIT`` characters.
@@ -435,7 +456,7 @@ class ExternalCliLogins:
         if len(code) > _CODE_LIMIT or any(ord(char) < 32 or ord(char) == 127 for char in code):
             raise ExternalCliLoginError("code must be one line of printable text")
         async with self._lock(cli_agent):
-            run = self._runs.get(cli_agent)
+            run = self._own(cli_agent, initiator)
             if run is None or not run.wants_code():
                 raise ExternalCliLoginError(
                     f"{spec.label} is not asking for a code. Start the sign-in again.", "LOGIN_NOT_WAITING"
@@ -444,17 +465,17 @@ class ExternalCliLogins:
         deadline = time.monotonic() + _CODE_ANSWER_TIMEOUT_S
         while not run.done and time.monotonic() < deadline:
             await asyncio.sleep(0.1)
-        return await self.status(cli_agent)
+        return await self.status(cli_agent, initiator)
 
-    async def cancel(self, cli_agent: str) -> dict[str, Any]:
-        """Stop the CLI's sign-in; the state is then what its status command reports."""
+    async def cancel(self, cli_agent: str, initiator: object) -> dict[str, Any]:
+        """Stop ``initiator``'s sign-in; the state is then what the CLI's status command reports."""
         _spec(cli_agent)
         async with self._lock(cli_agent):
-            run = self._runs.pop(cli_agent, None)
-            if run is not None:
+            if self._own(cli_agent, initiator) is not None:
+                run = self._runs.pop(cli_agent)
                 await run.cancel()
                 logger.info("[external-cli] %s sign-in cancelled", cli_agent)
-        return await self.status(cli_agent)
+        return await self.status(cli_agent, initiator)
 
     async def close(self) -> None:
         runs = list(self._runs.values())

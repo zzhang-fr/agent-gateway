@@ -2366,13 +2366,24 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
         await channel.send_response(ws, req_id, ok=True, payload=payload)
 
     async def _external_cli_login_rpc(ws, req_id, params, operation):
-        """Serve one ``external_cli.login.*`` request: a CLI's own sign-in, run where the Gateway runs."""
+        """Serve one ``external_cli.login.*`` request: a CLI's own sign-in, run where the Gateway runs.
+
+        The sign-in runs with the Gateway's account and home folder, so only the host's owner may reach it: a
+        personal Gateway with the local AgentServer, asked by a browser on the same machine through no proxy (the
+        rule of the local cron list). Anyone else gets ``FORBIDDEN`` before the sign-ins are touched. The
+        connection is the sign-in's initiator.
+        """
         from agent_gateway.common.external_cli_login import (
             ExternalCliLoginError,
             external_cli_login_kinds,
             external_cli_logins,
         )
 
+        if _is_enterprise_edition() or not _is_local_owner_browser(ws, _resolve(agent_client)):
+            await channel.send_response(
+                ws, req_id, ok=False, error="only the host's owner may sign a CLI in", code="FORBIDDEN"
+            )
+            return
         cli_agent = str((params if isinstance(params, dict) else {}).get("cli_agent") or "").strip().lower()
         if cli_agent not in external_cli_login_kinds():
             await channel.send_response(
@@ -2382,26 +2393,27 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
         # A frozen desktop Gateway exposes the managed CLIs and SDKs on its first external-CLI request.
         _activate_managed_external_cli_paths_if_needed()
         try:
-            payload = await operation(external_cli_logins(), cli_agent)
+            payload = await operation(external_cli_logins(), cli_agent, ws)
         except ExternalCliLoginError as exc:
             await channel.send_response(ws, req_id, ok=False, error=str(exc), code=exc.code)
             return
         await channel.send_response(ws, req_id, ok=True, payload=payload)
 
     async def _external_cli_login_status(ws, req_id, params, session_id):
-        await _external_cli_login_rpc(ws, req_id, params, lambda logins, cli: logins.status(cli))
+        await _external_cli_login_rpc(ws, req_id, params, lambda logins, cli, ws: logins.status(cli, ws))
 
     async def _external_cli_login_start(ws, req_id, params, session_id):
-        await _external_cli_login_rpc(ws, req_id, params, lambda logins, cli: logins.start(cli))
+        await _external_cli_login_rpc(ws, req_id, params, lambda logins, cli, ws: logins.start(cli, ws))
 
     async def _external_cli_login_submit_code(ws, req_id, params, session_id):
         code = params.get("code") if isinstance(params, dict) else None
         await _external_cli_login_rpc(
-            ws, req_id, params, lambda logins, cli: logins.submit_code(cli, code if isinstance(code, str) else ""),
+            ws, req_id, params,
+            lambda logins, cli, ws: logins.submit_code(cli, code if isinstance(code, str) else "", ws),
         )
 
     async def _external_cli_login_cancel(ws, req_id, params, session_id):
-        await _external_cli_login_rpc(ws, req_id, params, lambda logins, cli: logins.cancel(cli))
+        await _external_cli_login_rpc(ws, req_id, params, lambda logins, cli, ws: logins.cancel(cli, ws))
 
     async def _external_cli_validate_paths(ws, req_id, params, session_id):
         if not isinstance(params, dict):
@@ -5259,7 +5271,9 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             return None
         return job
 
-    def _is_local_cron_browser(ws, client) -> bool:
+    def _is_local_owner_browser(ws, client) -> bool:
+        """Whether ``ws`` is the host owner's own browser: a personal Gateway with the local AgentServer, a loopback
+        peer on a loopback socket, no proxy header and a loopback ``Origin``."""
         from agent_gateway.routing.e2a_proxy import is_legacy_shared_directory_client
 
         loopback = {"localhost", "127.0.0.1", "::1"}
@@ -5307,7 +5321,7 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             identity["user_id"] = uid_str
             if all(key not in raw and not identity[key] for key in ("group_id", "bot_id")):
                 client = _resolve(agent_client)
-                local_browser = _is_local_cron_browser(ws, client)
+                local_browser = _is_local_owner_browser(ws, client)
                 verified_owner = (
                     getattr(client, "auth_enabled", False) is True
                     and getattr(ws, "authenticated_user_id", None) == uid_str

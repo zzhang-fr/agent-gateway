@@ -3820,52 +3820,107 @@ async def test_external_cli_models_exposes_the_managed_clis_first(monkeypatch):
     assert order == ["activate", "list claude"]
 
 
-@pytest.mark.asyncio
-async def test_external_cli_login_methods_serve_the_cli_sign_in(monkeypatch):
+def _owner_browser(**changes):
+    """A connection of the host owner's own browser: loopback peer and socket, loopback Origin, no proxy."""
+    fields = {
+        "remote_address": ("127.0.0.1", 52000),
+        "local_address": ("127.0.0.1", 19000),
+        "request_headers": {"origin": "http://127.0.0.1:5173"},
+    }
+    fields.update(changes)
+    return SimpleNamespace(**fields)
+
+
+def _bind_external_cli_logins(monkeypatch, client=None):
     from agent_gateway.common import external_cli_login
 
-    calls: list[tuple[str, str]] = []
+    calls: list[tuple] = []
     monkeypatch.setattr(
-        app_web_handlers, "_activate_managed_external_cli_paths_if_needed", lambda: calls.append(("activate", "")),
+        app_web_handlers, "_activate_managed_external_cli_paths_if_needed", lambda: calls.append(("activate",)),
     )
 
     class FakeLogins:
-        async def status(self, cli_agent):
-            calls.append(("status", cli_agent))
+        async def status(self, cli_agent, initiator):
+            calls.append(("status", cli_agent, initiator))
             return {"cli_agent": cli_agent, "status": "none", "signed_in": False}
 
-        async def start(self, cli_agent):
-            calls.append(("start", cli_agent))
+        async def start(self, cli_agent, initiator):
+            calls.append(("start", cli_agent, initiator))
             return {"cli_agent": cli_agent, "status": "waiting", "url": "https://claude.com/cai/oauth/authorize"}
 
-        async def submit_code(self, cli_agent, code):
-            calls.append(("submit_code", code))
+        async def submit_code(self, cli_agent, code, initiator):
+            calls.append(("submit_code", code, initiator))
             raise external_cli_login.ExternalCliLoginError("not asking", "LOGIN_NOT_WAITING")
 
-        async def cancel(self, cli_agent):
-            calls.append(("cancel", cli_agent))
+        async def cancel(self, cli_agent, initiator):
+            calls.append(("cancel", cli_agent, initiator))
             return {"cli_agent": cli_agent, "status": "none", "signed_in": False}
 
     monkeypatch.setattr(external_cli_login, "external_cli_logins", lambda: FakeLogins())
     channel = FakeWebChannel()
-    _register_web_handlers(WebHandlersBindParams(channel=channel))
+    channel.config = SimpleNamespace(host="127.0.0.1")
+    _register_web_handlers(WebHandlersBindParams(
+        channel=channel, agent_client=WebSocketAgentServerClient() if client is None else client,
+    ))
+    return channel, calls
 
-    await channel.methods["external_cli.login.start"](object(), "r1", {"cli_agent": "Claude"}, "s")
+
+@pytest.mark.asyncio
+async def test_external_cli_login_methods_serve_the_cli_sign_in(monkeypatch):
+    channel, calls = _bind_external_cli_logins(monkeypatch)
+    ws = _owner_browser()
+
+    await channel.methods["external_cli.login.start"](ws, "r1", {"cli_agent": "Claude"}, "s")
     assert channel.responses[-1]["ok"] is True
     assert channel.responses[-1]["payload"]["status"] == "waiting"
-    await channel.methods["external_cli.login.submit_code"](object(), "r2", {"cli_agent": "claude", "code": "c"}, "s")
+    await channel.methods["external_cli.login.submit_code"](ws, "r2", {"cli_agent": "claude", "code": "c"}, "s")
     assert channel.responses[-1]["ok"] is False
     assert channel.responses[-1]["code"] == "LOGIN_NOT_WAITING"
-    await channel.methods["external_cli.login.submit_code"](object(), "r3", {"cli_agent": "claude", "code": 7}, "s")
-    await channel.methods["external_cli.login.cancel"](object(), "r4", {"cli_agent": "codex"}, "s")
+    await channel.methods["external_cli.login.submit_code"](ws, "r3", {"cli_agent": "claude", "code": 7}, "s")
+    await channel.methods["external_cli.login.cancel"](ws, "r4", {"cli_agent": "codex"}, "s")
     assert channel.responses[-1]["ok"] is True
-    await channel.methods["external_cli.login.status"](object(), "r5", {"cli_agent": "codex"}, "s")
+    await channel.methods["external_cli.login.status"](ws, "r5", {"cli_agent": "codex"}, "s")
     assert channel.responses[-1]["payload"]["signed_in"] is False
     for req_id, params in (("r6", {"cli_agent": "gemini"}), ("r7", ["claude"]), ("r8", None)):
-        await channel.methods["external_cli.login.status"](object(), req_id, params, "s")
+        await channel.methods["external_cli.login.status"](ws, req_id, params, "s")
         assert channel.responses[-1]["ok"] is False
         assert channel.responses[-1]["code"] == "BAD_REQUEST"
+    # Each call names its connection as the sign-in's initiator.
     assert calls == [
-        ("activate", ""), ("start", "claude"), ("activate", ""), ("submit_code", "c"), ("activate", ""),
-        ("submit_code", ""), ("activate", ""), ("cancel", "codex"), ("activate", ""), ("status", "codex"),
+        ("activate",), ("start", "claude", ws), ("activate",), ("submit_code", "c", ws), ("activate",),
+        ("submit_code", "", ws), ("activate",), ("cancel", "codex", ws), ("activate",), ("status", "codex", ws),
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    ["remote peer", "remote socket", "forwarded", "remote origin", "no origin", "remote agent server", "enterprise"],
+)
+async def test_external_cli_login_methods_serve_only_the_host_owner(monkeypatch, case):
+    client = SimpleNamespace(server_ready=True) if case == "remote agent server" else None
+    channel, calls = _bind_external_cli_logins(monkeypatch, client)
+    if case == "enterprise":
+        monkeypatch.setattr(app_web_handlers, "_is_enterprise_edition", lambda: True)
+    ws = {
+        "remote peer": lambda: _owner_browser(remote_address=("192.0.2.10", 52000)),
+        "remote socket": lambda: _owner_browser(local_address=("192.0.2.1", 19000)),
+        "forwarded": lambda: _owner_browser(
+            request_headers={"origin": "http://127.0.0.1:5173", "X-Forwarded-For": "192.0.2.10"},
+        ),
+        "remote origin": lambda: _owner_browser(request_headers={"origin": "https://example.invalid"}),
+        "no origin": lambda: _owner_browser(request_headers={}),
+    }.get(case, _owner_browser)()
+
+    for method, params in (
+        ("status", {"cli_agent": "claude"}),
+        ("start", {"cli_agent": "claude"}),
+        ("submit_code", {"cli_agent": "claude", "code": "c"}),
+        ("cancel", {"cli_agent": "claude"}),
+        ("status", {"cli_agent": "gemini"}),
+    ):
+        await channel.methods[f"external_cli.login.{method}"](ws, "r", params, "s")
+        assert channel.responses[-1]["ok"] is False
+        assert channel.responses[-1]["code"] == "FORBIDDEN"
+    # Refused before the CLI paths or the sign-ins are touched.
+    assert calls == []
